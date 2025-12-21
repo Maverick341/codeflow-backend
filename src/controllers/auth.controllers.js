@@ -26,13 +26,16 @@ import {
 } from '../utils/auth.utils.js';
 
 const registerUser = asyncHandler(async (req, res) => {
-    const { fullname, email, username, password } = req.body;
+    let { fullname, email, username, password } = req.body;
 
-    if (
-        [fullname, email, username, password].some(
-            (field) => field?.trim() === ''
-        )
-    ) {
+    fullname = typeof fullname === 'string' ? fullname.trim() : fullname;
+    email = typeof email === 'string' ? email.trim().toLowerCase() : email;
+    username = typeof username === 'string' ? username.trim() : username;
+
+    const isEmpty = (v) =>
+        v == null || (typeof v === 'string' && v.trim() === '');
+
+    if ([fullname, email, username, password].some(isEmpty)) {
         throw new ApiError(400, 'All fields are required', {
             code: ErrorCodes.MISSING_FIELDS,
         });
@@ -40,12 +43,16 @@ const registerUser = asyncHandler(async (req, res) => {
 
     const existingUser = await db.user.findFirst({
         where: {
-            OR: [{ email }, { username }],
+            OR: [
+                { email: { equals: email, mode: 'insensitive' } },
+                { username: { equals: username, mode: 'insensitive' } },
+            ],
         },
+        select: { id: true },
     });
 
     if (existingUser) {
-        throw new ApiError(400, 'User with email or username already exists', {
+        throw new ApiError(409, 'User with email or username already exists', {
             code: ErrorCodes.USER_ALREADY_EXISTS,
         });
     }
@@ -62,22 +69,29 @@ const registerUser = asyncHandler(async (req, res) => {
 
     // const avatar = await uploadOnCloudinary(avatarLocalPath);
 
-    const user = await db.user.create({
-        data: {
-            fullname,
-            // avatarUrl: avatar.url,
-            email,
-            username,
-            password,
-            role: Role.USER,
-        },
-    });
-    console.log(user);
-
-    if (!user) {
-        throw new ApiError(404, 'User not registered', {
-            code: ErrorCodes.USER_NOT_REGISTERED,
+    let user;
+    try {
+        user = await db.user.create({
+            data: {
+                fullname,
+                email,
+                username,
+                password, // hash before this in real apps
+                role: Role.USER,
+            },
         });
+    } catch (err) {
+        if (
+            err instanceof Prisma.PrismaClientKnownRequestError &&
+            err.code === 'P2002'
+        ) {
+            throw new ApiError(
+                409,
+                'User with email or username already exists',
+                { code: ErrorCodes.USER_ALREADY_EXISTS }
+            );
+        }
+        throw err;
     }
 
     const [unHashedToken, hashedToken, tokenExpiry] = generateTemporaryToken();
@@ -102,7 +116,7 @@ const registerUser = asyncHandler(async (req, res) => {
     });
 
     const response = new ApiResponse(
-        200,
+        201,
         sanitize(user),
         'User registered successfully. Please verify your email now.'
     );
@@ -134,13 +148,13 @@ const verifyEmail = asyncHandler(async (req, res) => {
         });
     }
 
-    if (user.emailVerificationTokenExpiry < Date()) {
+    if (user.emailVerificationTokenExpiry < new Date()) {
         throw new ApiError(400, 'Token has expired', {
             code: ErrorCodes.TOKEN_EXPIRED,
         });
     }
 
-    if (user.isVerified) {
+    if (user.isEmailVerified) {
         return res
             .status(200)
             .json(
@@ -152,8 +166,12 @@ const verifyEmail = asyncHandler(async (req, res) => {
             );
     }
 
-    await db.user.update({
-        where: { id: user.id },
+    // Edge Case: Token reuse race condition 
+    await db.user.updateMany({
+        where: {
+            id: user.id,
+            emailVerificationToken: hashedToken,
+        },
         data: {
             isEmailVerified: true,
             emailVerificationToken: null,
@@ -175,7 +193,7 @@ const verifyEmail = asyncHandler(async (req, res) => {
     console.log('User is verified');
 
     const response = new ApiResponse(
-        201,
+        200,
         sanitize(updatedUser),
         'User account is verified'
     );
