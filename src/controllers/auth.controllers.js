@@ -13,7 +13,8 @@ import { ErrorCodes } from '../utils/constants.js';
 import { ApiResponse } from '../utils/api-response.js';
 import { uploadOnCloudinary } from '../libs/cloudinary.js';
 import { db } from '../libs/db.js';
-import { Role } from '../generated/prisma/index.js';
+import { Prisma } from '../generated/prisma/client.ts';
+import { Role } from '../generated/prisma/enums.ts';
 import {
     comparePassword,
     generateAccessToken,

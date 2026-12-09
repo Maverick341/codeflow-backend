@@ -18,6 +18,8 @@ Here're some of the project's best features:
 
 <h2>🛠️ Installation Steps:</h2>
 
+Use Node.js 22.18 or newer on the 22.x line, or Node.js 24.x.
+
 <p>1. Clone the repo</p>
 
 ```
@@ -40,6 +42,7 @@ cp .env.example .env
 
 ```
 npx prisma migrate dev
+npm run prisma:generate
 ```
 
 <p>5. Start the server</p>
@@ -47,6 +50,8 @@ npx prisma migrate dev
 ```
 npm run dev
 ```
+
+Run `npm run prisma:generate` after schema changes and during deployment before starting the server. Generate the client before running `node scripts/createAdmin.js` as well.
 
 <h2>🍰 Contribution Guidelines:</h2>
 

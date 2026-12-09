@@ -5,7 +5,7 @@ import {
     submitBatch,
 } from '../libs/judge0.js';
 import { asyncHandler } from '../utils/async-handler.js';
-import { Status } from '../generated/prisma/index.js';
+import { Status } from '../generated/prisma/enums.ts';
 import { ApiResponse } from '../utils/api-response.js';
 import { ApiError } from '../utils/api-error.js';
 import { ErrorCodes } from '../utils/constants.js';
