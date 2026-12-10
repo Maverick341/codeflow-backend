@@ -6,7 +6,7 @@ import { ApiError } from './api-error.js';
 import { ErrorCodes } from './constants.js';
 
 const comparePassword = async (password, user) => {
-    return await bcrypt.compare(password, user.password);
+    return Boolean(user.password) && bcrypt.compare(password, user.password);
 };
 
 const generateAccessToken = (user) => {
@@ -35,6 +35,7 @@ const generateRefreshToken = (user) => {
         process.env.REFRESH_TOKEN_SECRET,
         {
             expiresIn: process.env.REFRESH_TOKEN_EXPIRY,
+            jwtid: crypto.randomUUID(),
         }
     );
 };
@@ -96,7 +97,7 @@ const verifyGoogleToken = async (token) => {
     try {
         const decoded = jwt.decode(token, { complete: true });
         if (!decoded) {
-            throw new ApiError(400, 'Invalid id Token', {
+            throw new ApiError(401, 'Invalid ID token', {
                 code: ErrorCodes.INVALID_ID_TOKEN,
             });
         }
@@ -107,12 +108,15 @@ const verifyGoogleToken = async (token) => {
         const verifiedToken = jwt.verify(token, signingKey, {
             algorithms: ['RS256'],
             audience: process.env.GOOGLE_CLIENT_ID,
+            issuer: ['https://accounts.google.com', 'accounts.google.com'],
         });
         return verifiedToken;
     } catch (error) {
-        console.log('Error verifying token:', error);
-        throw new ApiError(400, 'Token verification failed', {
-            code: ErrorCodes.UNKNOWN_ERROR,
+        if (error instanceof ApiError) {
+            throw error;
+        }
+        throw new ApiError(401, 'Invalid ID token', {
+            code: ErrorCodes.INVALID_ID_TOKEN,
         });
     }
 };

@@ -70,6 +70,7 @@ const registerUser = asyncHandler(async (req, res) => {
 
     // const avatar = await uploadOnCloudinary(avatarLocalPath);
 
+    const [unHashedToken, hashedToken, tokenExpiry] = generateTemporaryToken();
     let user;
     try {
         user = await db.user.create({
@@ -77,7 +78,9 @@ const registerUser = asyncHandler(async (req, res) => {
                 fullname,
                 email,
                 username,
-                password, // hash before this in real apps
+                password,
+                emailVerificationToken: hashedToken,
+                emailVerificationTokenExpiry: tokenExpiry,
                 role: Role.USER,
             },
         });
@@ -94,16 +97,6 @@ const registerUser = asyncHandler(async (req, res) => {
         }
         throw err;
     }
-
-    const [unHashedToken, hashedToken, tokenExpiry] = generateTemporaryToken();
-
-    await db.user.update({
-        where: { id: user.id },
-        data: {
-            emailVerificationToken: hashedToken,
-            emailVerificationTokenExpiry: tokenExpiry,
-        },
-    });
 
     const verificationUrl = `${process.env.CLIENT_URL}/verify-email/${unHashedToken}`;
 
@@ -136,42 +129,10 @@ const verifyEmail = asyncHandler(async (req, res) => {
 
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
 
-    const user = await db.user.findFirst({
+    const [updatedUser] = await db.user.updateManyAndReturn({
         where: {
             emailVerificationToken: hashedToken,
             emailVerificationTokenExpiry: { gt: new Date() },
-        },
-    });
-
-    if (!user) {
-        throw new ApiError(400, 'Invalid Token', {
-            code: ErrorCodes.TOKEN_INVALID,
-        });
-    }
-
-    if (user.emailVerificationTokenExpiry < new Date()) {
-        throw new ApiError(400, 'Token has expired', {
-            code: ErrorCodes.TOKEN_EXPIRED,
-        });
-    }
-
-    if (user.isEmailVerified) {
-        return res
-            .status(200)
-            .json(
-                new ApiResponse(
-                    200,
-                    user.toPublicUserJSON(),
-                    'Your email is already verified.'
-                )
-            );
-    }
-
-    // Edge Case: Token reuse race condition 
-    await db.user.updateMany({
-        where: {
-            id: user.id,
-            emailVerificationToken: hashedToken,
         },
         data: {
             isEmailVerified: true,
@@ -179,19 +140,11 @@ const verifyEmail = asyncHandler(async (req, res) => {
             emailVerificationTokenExpiry: null,
         },
     });
-
-    const updatedUser = await db.user.findUnique({
-        where: { id: user.id },
-        select: {
-            id: true,
-            email: true,
-            username: true,
-            isEmailVerified: true,
-            role: true,
-        },
-    });
-
-    console.log('User is verified');
+    if (!updatedUser) {
+        throw new ApiError(400, 'Invalid or expired token', {
+            code: ErrorCodes.TOKEN_INVALID,
+        });
+    }
 
     const response = new ApiResponse(
         200,
@@ -235,13 +188,25 @@ const resendVerificationEmail = asyncHandler(async (req, res) => {
 
     const [unHashedToken, hashedToken, tokenExpiry] = generateTemporaryToken();
 
-    await db.user.update({
-        where: { id: user.id },
+    const { count } = await db.user.updateMany({
+        where: { id: user.id, isEmailVerified: false },
         data: {
             emailVerificationToken: hashedToken,
             emailVerificationTokenExpiry: tokenExpiry,
         },
     });
+
+    if (!count) {
+        return res
+            .status(200)
+            .json(
+                new ApiResponse(
+                    200,
+                    { isEmailVerified: true },
+                    'Your email is already verified. Please log in'
+                )
+            );
+    }
 
     const verificationUrl = `${process.env.CLIENT_URL}/verify-email/${unHashedToken}`;
 
@@ -292,8 +257,6 @@ const loginUser = asyncHandler(async (req, res) => {
 
     const isMatch = await comparePassword(password, user);
 
-    console.log(isMatch);
-
     if (!isMatch) {
         throw new ApiError(400, 'Invalid password', {
             code: ErrorCodes.PASSWORDS_DO_NOT_MATCH,
@@ -302,7 +265,6 @@ const loginUser = asyncHandler(async (req, res) => {
 
     const accessToken = generateAccessToken(user);
     const refreshToken = generateRefreshToken(user);
-    console.log('Refresh Token:', refreshToken);
 
     await db.user.update({
         where: { id: user.id },
@@ -332,7 +294,7 @@ const loginUser = asyncHandler(async (req, res) => {
 const getUser = asyncHandler(async (req, res) => {
     const targetUserId = req.params.userId || req.user.id;
 
-    if (req.params.userId && req.user.role !== 'admin') {
+    if (req.params.userId && req.user.role !== Role.ADMIN) {
         throw new ApiError(403, "Forbidden: You cannot view this user's data", {
             code: ErrorCodes.UNAUTHORIZED_ACCESS,
         });
@@ -371,25 +333,22 @@ const logoutUser = asyncHandler(async (req, res) => {
         });
     }
 
-    const refreshDecoded = jwt.verify(token, process.env.REFRESH_TOKEN_SECRET);
-
-    const user = await db.user.findUnique({
-        where: {
-            id: refreshDecoded.id,
-        },
-    });
-
-    if (!user) {
-        throw new ApiError(401, 'Unauthorized Access', {
-            code: ErrorCodes.UNAUTHORIZED_ACCESS,
+    let decoded;
+    try {
+        decoded = jwt.verify(token, process.env.REFRESH_TOKEN_SECRET);
+    } catch {
+        throw new ApiError(401, 'Invalid refresh token', {
+            code: ErrorCodes.REFRESH_TOKEN_INVALID,
         });
     }
-
-    await db.user.update({
-        where: { id: user.id },
-        data: {
-            refreshToken: null,
-        },
+    if (typeof decoded?.id !== 'string') {
+        throw new ApiError(401, 'Invalid refresh token', {
+            code: ErrorCodes.REFRESH_TOKEN_INVALID,
+        });
+    }
+    await db.user.updateMany({
+        where: { id: decoded.id, refreshToken: token },
+        data: { refreshToken: null },
     });
 
     const cookieOptions = {
@@ -411,8 +370,6 @@ const logoutUser = asyncHandler(async (req, res) => {
 const refreshAccessToken = asyncHandler(async (req, res) => {
     const refreshToken = req.cookies?.refreshToken;
 
-    console.log(refreshToken);
-
     if (!refreshToken) {
         throw new ApiError(401, 'No refresh token', {
             code: ErrorCodes.REFRESH_TOKEN_MISSING,
@@ -428,9 +385,14 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
         });
     }
 
+    if (typeof decoded?.id !== 'string') {
+        throw new ApiError(403, 'Invalid refresh token', {
+            code: ErrorCodes.REFRESH_TOKEN_INVALID,
+        });
+    }
     const user = await db.user.findUnique({
         where: {
-            id: decoded?.id,
+            id: decoded.id,
         },
     });
 
@@ -440,22 +402,17 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
         });
     }
 
-    console.log(user.refreshToken);
-
-    if (refreshToken !== user?.refreshToken) {
+    const newAccessToken = generateAccessToken(user);
+    const newRefreshToken = generateRefreshToken(user);
+    const { count } = await db.user.updateMany({
+        where: { id: user.id, refreshToken },
+        data: { refreshToken: newRefreshToken },
+    });
+    if (!count) {
         throw new ApiError(401, 'Refresh token is expired or used', {
             code: ErrorCodes.REFRESH_TOKEN_EXPIRED,
         });
     }
-    const newAccessToken = generateAccessToken(user);
-    const newRefreshToken = generateRefreshToken(user);
-
-    await db.user.update({
-        where: { id: user.id },
-        data: {
-            refreshToken: newRefreshToken,
-        },
-    });
 
     const options = {
         httpOnly: true,
@@ -483,8 +440,6 @@ const resetPasswordRequest = asyncHandler(async (req, res) => {
             email,
         },
     });
-
-    console.log(user);
 
     if (!user) {
         throw new ApiError(401, 'Invalid Email. No user found', {
@@ -543,35 +498,23 @@ const resetPassword = asyncHandler(async (req, res) => {
 
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
 
-    const user = await db.user.findFirst({
+    const [updatedUser] = await db.user.updateManyAndReturn({
         where: {
             forgotPasswordToken: hashedToken,
             forgotPasswordTokenExpiry: { gt: new Date() },
         },
-    });
-
-    if (!user) {
-        console.log('Token invalid');
-        throw new ApiError(400, 'Invalid or expired token', {
-            code: ErrorCodes.TOKEN_INVALID,
-        });
-    }
-
-    if (user.forgotPasswordTokenExpiry < Date.now()) {
-        console.log('Token expired');
-        throw new ApiError(400, 'Token has expired', {
-            code: ErrorCodes.TOKEN_EXPIRED,
-        });
-    }
-
-    const updatedUser = await db.user.update({
-        where: { id: user.id },
         data: {
             password,
+            refreshToken: null,
             forgotPasswordToken: null,
             forgotPasswordTokenExpiry: null,
         },
     });
+    if (!updatedUser) {
+        throw new ApiError(400, 'Invalid or expired token', {
+            code: ErrorCodes.TOKEN_INVALID,
+        });
+    }
 
     const response = new ApiResponse(
         201,
@@ -587,7 +530,7 @@ const updateUserDetails = asyncHandler(async (req, res) => {
 
     const targetUserId = req.params.userId || req.user.id;
 
-    if (req.params.userId && req.user.role !== 'admin') {
+    if (req.params.userId && req.user.role !== Role.ADMIN) {
         throw new ApiError(
             403,
             'Forbidden: Not authorized to update this user',
@@ -679,9 +622,54 @@ const updateUserAvatar = asyncHandler(async (req, res) => {
     return res.status(response.statusCode).json(response);
 });
 
-const googleLogin = asyncHandler(async (req, res) => {
-    console.log('Google login initiated');
+async function createOAuthUser(data) {
+    try {
+        return await db.user.create({ data });
+    } catch (error) {
+        if (
+            !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+            error.code !== 'P2002'
+        ) {
+            throw error;
+        }
+        if (
+            await db.user.findUnique({
+                where: { email: data.email },
+                select: { id: true },
+            })
+        ) {
+            throw new ApiError(
+                409,
+                'An account already exists for this email. Sign in using your existing method.',
+                {
+                    code: ErrorCodes.OAUTH_ACCOUNT_EXISTS,
+                }
+            );
+        }
+        throw new ApiError(409, 'Account or username already exists', {
+            code: ErrorCodes.USER_ALREADY_EXISTS,
+        });
+    }
+}
 
+const googleCookieOptions = {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+};
+
+function setGoogleSessionCookies(res, { accessToken, refreshToken }) {
+    res.cookie('accessToken', accessToken, {
+        ...googleCookieOptions,
+        maxAge: 3600000,
+    });
+    res.cookie('refreshToken', refreshToken, {
+        ...googleCookieOptions,
+        maxAge: 86400000,
+    });
+}
+
+const googleLogin = asyncHandler(async (req, res) => {
     const token = req.cookies.accessToken;
     if (token) {
         throw new ApiError(
@@ -696,40 +684,38 @@ const googleLogin = asyncHandler(async (req, res) => {
     const state = generateState();
     const nonce = generateNonce();
 
+    // Store state and nonce in session cookies
     res.cookie('oauth_state', state, {
-        httpOnly: true,
+        ...googleCookieOptions,
         maxAge: 600000,
-        sameSite: 'lax',
     });
-
     res.cookie('oauth_nonce', nonce, {
-        httpOnly: true,
+        ...googleCookieOptions,
         maxAge: 600000,
-        sameSite: 'lax',
     });
 
-    const googleAuthUrl =
-        `https://accounts.google.com/o/oauth2/v2/auth?` +
-        `client_id=${process.env.GOOGLE_CLIENT_ID}` +
-        `&redirect_uri=${process.env.GOOGLE_REDIRECT_URI}` +
-        `&response_type=code` +
-        `&scope=email%20profile%20openid` +
-        `&access_type=offline` +
-        `&prompt=consent` +
-        `&state=${state}` +
-        `&nonce=${nonce}`;
-
-    res.redirect(googleAuthUrl);
+    const params = new URLSearchParams({
+        client_id: process.env.GOOGLE_CLIENT_ID,
+        redirect_uri: process.env.GOOGLE_REDIRECT_URI,
+        response_type: 'code',
+        scope: 'email profile openid',
+        access_type: 'offline',
+        prompt: 'consent',
+        state,
+        nonce,
+    });
+    return res.redirect(
+        `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`
+    );
 });
 
 const googleCallback = asyncHandler(async (req, res) => {
-    const { code, state } = req.query;
-
+    const { code, state, error } = req.query;
     const savedState = req.cookies.oauth_state;
     const savedNonce = req.cookies.oauth_nonce;
 
-    res.clearCookie('oauth_state');
-    res.clearCookie('oauth_nonce');
+    res.clearCookie('oauth_state', googleCookieOptions);
+    res.clearCookie('oauth_nonce', googleCookieOptions);
 
     if (!state || !savedState || state !== savedState) {
         throw new ApiError(401, 'Invalid state parameter', {
@@ -737,6 +723,17 @@ const googleCallback = asyncHandler(async (req, res) => {
         });
     }
 
+    if (error || typeof code !== 'string' || !code.trim()) {
+        throw new ApiError(
+            400,
+            error
+                ? 'Google sign-in was denied'
+                : 'Missing Google authorization code',
+            { code: ErrorCodes.INVALID_AUTH_CODE }
+        );
+    }
+
+    // Exchange code for Google tokens
     const tokenResponse = await axios.post(
         'https://oauth2.googleapis.com/token',
         null,
@@ -751,10 +748,7 @@ const googleCallback = asyncHandler(async (req, res) => {
         }
     );
 
-    console.log(tokenResponse);
-
-    const { id_token, access_token, refresh_token } = tokenResponse.data;
-
+    const { id_token } = tokenResponse.data;
     if (!id_token) {
         throw new ApiError(400, 'Missing ID token from Google', {
             code: ErrorCodes.MISSING_ID_TOKEN,
@@ -762,7 +756,6 @@ const googleCallback = asyncHandler(async (req, res) => {
     }
 
     const decodedToken = await verifyGoogleToken(id_token);
-
     if (!decodedToken) {
         throw new ApiError(401, 'Invalid ID token', {
             code: ErrorCodes.INVALID_ID_TOKEN,
@@ -775,123 +768,118 @@ const googleCallback = asyncHandler(async (req, res) => {
         });
     }
 
-    const googleProfilePic = decodedToken.picture.replace(
-        /=s\d+-c$/,
-        '=s256-c'
-    );
+    const { sub: googleId, email: googleEmail, email_verified } = decodedToken;
+    if (typeof googleId !== 'string' || !googleId.trim()) {
+        throw new ApiError(401, 'Invalid ID token', {
+            code: ErrorCodes.INVALID_ID_TOKEN,
+        });
+    }
 
-    let user = await db.user.findUnique({
-        where: { email: decodedToken.email },
-    });
-
+    const user = await db.user.findUnique({ where: { googleId } });
     if (!user) {
+        const email =
+            typeof googleEmail === 'string'
+                ? googleEmail.trim().toLowerCase()
+                : '';
+        if (email_verified !== true || !email) {
+            throw new ApiError(
+                400,
+                'Verify an email address on Google before signing up',
+                { code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED }
+            );
+        }
+
+        if (await db.user.findUnique({ where: { email } })) {
+            throw new ApiError(
+                409,
+                'An account already exists for this email. Sign in using your existing method.',
+                { code: ErrorCodes.OAUTH_ACCOUNT_EXISTS }
+            );
+        }
+
         const tempToken = jwt.sign(
             {
-                googleId: decodedToken.sub,
-                email: decodedToken.email,
+                googleId,
+                email,
+                emailVerified: true,
                 name: decodedToken.name,
-                url: googleProfilePic,
-                googleRefreshToken: refresh_token || null,
+                url: decodedToken.picture?.replace(/=s\d+-c$/, '=s256-c'),
             },
             process.env.TEMP_TOKEN_SECRET,
             { expiresIn: '5m' }
         );
 
         res.cookie('tempToken', tempToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            maxAge: 5 * 60 * 1000, // 5 min
+            ...googleCookieOptions,
+            maxAge: 5 * 60 * 1000,
         });
 
         return res.redirect(`${process.env.CLIENT_URL}/complete-profile`);
-
-        // return res.redirect(`${process.env.CLIENT_URL}/complete-profile?token=${tempToken}`);
-    } else {
-        const updates = {};
-
-        if (!user.googleId) updates.googleId = decodedToken.sub;
-        if (refresh_token && user.refreshToken !== refresh_token) {
-            updates.refreshToken = refresh_token;
-        }
-
-        let updatedUser = user;
-        if (Object.keys(updates).length > 0) {
-            updatedUser = await db.user.update({
-                where: { id: user.id },
-                data: updates,
-            });
-        }
-
-        const accessToken = generateAccessToken(updatedUser);
-        const refreshToken = generateRefreshToken(updatedUser);
-
-        res.cookie('accessToken', accessToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            maxAge: 3600000, // 1 hour
-        });
-
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            maxAge: 86400000, // 24 hour
-        });
-
-        const response = new ApiResponse(
-            200,
-            sanitize(updatedUser),
-            'Google Login successful'
-        );
-
-        return res.status(response.statusCode).json(response);
     }
-});
-
-const completeGoogleSignup = asyncHandler(async (req, res) => {
-    const { username } = req.body;
-    const { email, googleId, name, url, googleRefreshToken } = req.tempUser;
-
-    res.clearCookie('tempToken');
-
-    const existingUser = await db.user.findUnique({
-        where: { username },
-    });
-
-    if (existingUser)
-        throw new ApiError(409, 'Username already taken', {
-            code: ErrorCodes.USER_ALREADY_EXISTS,
-        });
-
-    const user = await db.user.create({
-        data: {
-            username,
-            email,
-            googleId,
-            avatarUrl: url,
-            refreshToken: googleRefreshToken || null,
-        },
-    });
 
     const accessToken = generateAccessToken(user);
     const refreshToken = generateRefreshToken(user);
-
-    res.cookie('accessToken', accessToken, { httpOnly: true, maxAge: 3600000 });
-    res.cookie('refreshToken', refreshToken, {
-        httpOnly: true,
-        maxAge: 86400000,
+    await db.user.update({
+        where: { id: user.id },
+        data: { refreshToken },
     });
 
-    const response = new ApiResponse(
-        201,
-        sanitize(user),
-        'Google Signup completed'
-    );
+    setGoogleSessionCookies(res, { accessToken, refreshToken });
+    return res.redirect(new URL('/', process.env.CLIENT_URL).href);
+});
 
-    return res.status(response.statusCode).json(response);
+const completeGoogleSignup = asyncHandler(async (req, res) => {
+    const username =
+        typeof req.body.username === 'string'
+            ? req.body.username.trim().toLowerCase()
+            : '';
+    const { email, emailVerified, googleId, name, url } = req.tempUser;
+
+    if (emailVerified !== true) {
+        throw new ApiError(401, 'Restart Google sign-in to verify your email', {
+            code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED,
+        });
+    }
+
+    if (!username) {
+        throw new ApiError(400, 'Username is required', {
+            code: ErrorCodes.MISSING_FIELDS,
+        });
+    }
+
+    if (
+        await db.user.findUnique({ where: { username }, select: { id: true } })
+    ) {
+        throw new ApiError(409, 'Username already taken', {
+            code: ErrorCodes.USER_ALREADY_EXISTS,
+        });
+    }
+
+    const account = {
+        id: crypto.randomUUID(),
+        role: Role.USER,
+        email: email.trim().toLowerCase(),
+        username,
+    };
+    const accessToken = generateAccessToken(account);
+    const refreshToken = generateRefreshToken(account);
+    const user = await createOAuthUser({
+        ...account,
+        googleId,
+        fullname: name,
+        avatarUrl: url,
+        refreshToken,
+    });
+
+    res.clearCookie('tempToken', googleCookieOptions);
+    setGoogleSessionCookies(res, { accessToken, refreshToken });
+
+    return res
+        .status(201)
+        .json(new ApiResponse(201, sanitize(user), 'Google Signup completed'));
 });
 
 const githubLogin = asyncHandler(async (req, res) => {
-    console.log('Github Login triggered');
     const token = req.cookies.accessToken;
     if (token) {
         throw new ApiError(
@@ -956,70 +944,69 @@ const githubCallback = asyncHandler(async (req, res) => {
         },
     });
 
-    const { id, login, email, name, avatar_url } = userInfo.data;
+    const { id, login, name, avatar_url } = userInfo.data;
+    if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new ApiError(401, 'Invalid GitHub user ID', {
+            code: ErrorCodes.OAUTH_LOGIN_FAILED,
+        });
+    }
+    const githubId = String(id);
+    const existingUser = await db.user.findUnique({ where: { githubId } });
+    let account = existingUser;
 
-    const userProfilePic =
-        avatar_url || `https://github.com/identicons/${login}.png`;
-
-    // GitHub sometimes doesn't return email, so you might need a second call:
-    let userEmail = email;
-    if (!userEmail) {
+    if (!account) {
         const emails = await axios.get('https://api.github.com/user/emails', {
             headers: {
                 Authorization: `Bearer ${githubAccessToken}`,
             },
         });
-        const primaryEmail = emails.data.find((e) => e.primary && e.verified);
-        userEmail = primaryEmail?.email || `${login}@github.com`;
+        const verifiedEmails = emails.data.filter(
+            ({ email, verified }) =>
+                verified === true && typeof email === 'string' && email.trim()
+        );
+        const verifiedEmail =
+            verifiedEmails.find(({ primary }) => primary) ?? verifiedEmails[0];
+
+        if (!verifiedEmail) {
+            throw new ApiError(
+                400,
+                'Verify an email address on GitHub before signing up',
+                { code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED }
+            );
+        }
+
+        const email = verifiedEmail.email.trim().toLowerCase();
+        if (await db.user.findUnique({ where: { email } })) {
+            throw new ApiError(
+                409,
+                'An account already exists for this email. Sign in using your existing method.',
+                { code: ErrorCodes.OAUTH_ACCOUNT_EXISTS }
+            );
+        }
+
+        let username = login.trim().toLowerCase();
+        if (await db.user.findUnique({ where: { username } })) {
+            username = `${username}-${crypto.randomUUID().slice(0, 5)}`;
+        }
+
+        account = { id: crypto.randomUUID(), role: Role.USER, email, username };
     }
 
-    // Find or create user
-    let user = await db.user.findUnique({
-        where: { email: userEmail },
-    });
-    if (!user) {
-        let githubUsername = login;
-
-        const existingUser = await db.user.findUnique({
-            where: {
-                username: login,
-            },
-        });
-
-        if (existingUser) {
-            const randomSuffix = crypto.randomUUID().slice(0, 5);
-            githubUsername = `${login}-${randomSuffix}`;
-        }
-
-        user = await db.user.create({
-            data: {
-                githubId: id,
-                username: githubUsername,
-                email: userEmail,
-                fullname: name || login,
-                avatarUrl: userProfilePic,
-            },
-        });
-    } else {
-        if (!user.githubId) {
-            user.githubId = id;
-        }
-
-        if (!user.username) {
-            const existingUser = await db.user.findUnique({
-                where: {
-                    username: login,
-                },
-            });
-            user.username = existingUser
-                ? `${login}-${crypto.randomUUID().slice(0, 5)}`
-                : login;
-        }
-    }
-
-    // Generate JWT
-    const accessToken = generateAccessToken(user);
-    const refreshToken = generateRefreshToken(user);
+    const accessToken = generateAccessToken(account);
+    const refreshToken = generateRefreshToken(account);
+    const user = existingUser
+        ? await db.user.update({
+              where: { id: account.id },
+              data: { refreshToken },
+          })
+        : await createOAuthUser({
+              ...account,
+              githubId,
+              fullname: name || login,
+              avatarUrl:
+                  avatar_url || `https://github.com/identicons/${login}.png`,
+              refreshToken,
+          });
 
     res.cookie('accessToken', accessToken, {
         httpOnly: true,
@@ -1033,13 +1020,9 @@ const githubCallback = asyncHandler(async (req, res) => {
         maxAge: 3600000,
     });
 
-    const response = new ApiResponse(
-        201,
-        sanitize(user),
-        'GitHub Login successful'
-    );
-
-    return res.status(response.statusCode).json(response);
+    return res
+        .status(201)
+        .json(new ApiResponse(201, sanitize(user), 'GitHub Login successful'));
 });
 
 export {

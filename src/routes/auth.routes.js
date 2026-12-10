@@ -64,7 +64,7 @@ router
     .get(cookieBasedTokenValidator(), validate, isLoggedIn, logoutUser);
 router
     .route('/refreshAccessToken')
-    .get(cookieBasedTokenValidator(), validate, isLoggedIn, refreshAccessToken);
+    .get(cookieBasedTokenValidator(), validate, refreshAccessToken);
 router
     .route('/forgotPassword')
     .post(emailOnlyValidator(), validate, resetPasswordRequest);
