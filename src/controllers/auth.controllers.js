@@ -632,12 +632,12 @@ async function createOAuthUser(data) {
         ) {
             throw error;
         }
-        if (
-            await db.user.findUnique({
-                where: { email: data.email },
-                select: { id: true },
-            })
-        ) {
+        const constraint = error.meta?.driverAdapterError?.cause?.constraint;
+        const target =
+            constraint?.index ?? constraint?.fields ?? error.meta?.target;
+        const field = Array.isArray(target) ? target[0] : target;
+
+        if (field === 'User_email_key' || field === 'email') {
             throw new ApiError(
                 409,
                 'An account already exists for this email. Sign in using your existing method.',
@@ -645,6 +645,11 @@ async function createOAuthUser(data) {
                     code: ErrorCodes.OAUTH_ACCOUNT_EXISTS,
                 }
             );
+        }
+        if (field === 'User_username_key' || field === 'username') {
+            throw new ApiError(409, 'Username already taken', {
+                code: ErrorCodes.USER_ALREADY_EXISTS,
+            });
         }
         throw new ApiError(409, 'Account or username already exists', {
             code: ErrorCodes.USER_ALREADY_EXISTS,
@@ -866,6 +871,7 @@ const completeGoogleSignup = asyncHandler(async (req, res) => {
     const user = await createOAuthUser({
         ...account,
         googleId,
+        isEmailVerified: true,
         fullname: name,
         avatarUrl: url,
         refreshToken,
@@ -944,7 +950,7 @@ const githubCallback = asyncHandler(async (req, res) => {
         },
     });
 
-    const { id, login, name, avatar_url } = userInfo.data;
+    const { id, login, name, avatar_url } = userInfo.data ?? {};
     if (!Number.isSafeInteger(id) || id <= 0) {
         throw new ApiError(401, 'Invalid GitHub user ID', {
             code: ErrorCodes.OAUTH_LOGIN_FAILED,
@@ -1002,6 +1008,7 @@ const githubCallback = asyncHandler(async (req, res) => {
         : await createOAuthUser({
               ...account,
               githubId,
+              isEmailVerified: true,
               fullname: name || login,
               avatarUrl:
                   avatar_url || `https://github.com/identicons/${login}.png`,

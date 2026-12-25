@@ -6,7 +6,7 @@ dotenv.config({
     path: './.env',
 });
 
-const PORT = process.env.PORT || 4000;
+const PORT = process.env.PORT || 8001;
 
 async function main() {
     try {
